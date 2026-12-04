@@ -29,5 +29,5 @@ General priorities:
   NEON support is partially implemented, but not complete and not benchmarked
 
 * **SIMD support for AVX512**.
-  There is currently no support for this instruction set, and support is unstable
-  in rust itself.
+  AVX512 acceleration is available behind the `avx512` and `vpclmulqdq` features.
+  These features require Rust 1.89 or newer.

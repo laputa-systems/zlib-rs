@@ -11,16 +11,11 @@ Add a custom prefix to all exported symbols.
 
 The value of the `LIBZ_RS_SYS_PREFIX` is used as a prefix for all exported symbols. For example:
 
-```text
-> LIBZ_RS_SYS_PREFIX="MY_CUSTOM_PREFIX" cargo build -p libz-rs-sys --features=custom-prefix
-   Compiling libz-rs-sys v0.2.1 (/home/folkertdev/rust/zlib-rs/libz-rs-sys)
-    Finished `dev` profile [optimized + debuginfo] target(s) in 0.21s
-> objdump -tT target/debug/liblibz_rs_sys.so | grep "uncompress"
-0000000000081028 l     O .got	0000000000000000              _ZN7zlib_rs7inflate10uncompress17he7d985e55c58a189E$got
-000000000002c570 l     F .text	00000000000001ef              _ZN7zlib_rs7inflate10uncompress17he7d985e55c58a189E
-0000000000024330 g     F .text	000000000000008e              MY_CUSTOM_PREFIXuncompress
-0000000000024330 g    DF .text	000000000000008e  Base        MY_CUSTOM_PREFIXuncompress
+```sh
+LIBZ_RS_SYS_PREFIX="MY_CUSTOM_PREFIX" cargo build -p libz-rs-sys --features=custom-prefix
 ```
+
+This changes the exported `uncompress` symbol to `MY_CUSTOM_PREFIXuncompress`.
 
 **`c-allocator`, `rust-allocator`**
 
@@ -109,7 +104,7 @@ struct z_stream {
 }
 ```
 
-These functions can run arbitrary logic, so long as they satisfy their contract. This mechanism can be used e.g. on embedded systems to use an array in static memory as the working memory for (de)compression. For more information see the [`z_stream`](https://docs.rs/zlib-rs/latest/zlib_rs/c_api/struct.z_stream.html) documentation.
+These functions can run arbitrary logic, so long as they satisfy their contract. This mechanism can be used e.g. on embedded systems to use an array in static memory as the working memory for (de)compression. For more information see the [`z_stream`](https://docs.rs/libz-rs-sys/latest/libz_rs_sys/struct.z_stream.html) documentation.
 
 For convenience we provide two default memory allocators:
 

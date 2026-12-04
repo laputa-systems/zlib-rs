@@ -8,14 +8,14 @@ Build `zlib-rs` as a drop-in replacement for the zlib dynamic library.
 cargo build --release
 
 # the extension of a cdylib varies per platform
-cc -o zpipe zpipe.c target/release/libz_rs.so -I .
+cc -o zpipe zpipe.c target/release/libz_rs.so -I include
 
 # verify the implementation can compress and decompress our Cargo.toml
 ./zpipe < Cargo.toml | ./zpipe -d
 ```
 
-By default this build uses libc `malloc`/`free` to (de)allocate memory, and only depends on the rust `core` library.
-See below for the available feature flags.
+By default this build uses libc `malloc`/`free` to (de)allocate memory, and uses the rust standard
+library for CPU feature detection. See below for the available feature flags.
 
 The cdylib enables `panic="abort"`, meaning that when the rust code runs into a panic (e.g. from an assert), the program is aborted.
 Panics indicate bugs, and we'd appreciate a bug report for them if they ever appear in the wild.
@@ -49,7 +49,7 @@ Uses the rust standard library global allocator for memory allocation.
 cargo build --release --no-default-features
 ```
 
-No allocator is configured automatically. This means that, before [`inflateInit_`] or [`deflateInit_`] are called,
+No allocator is configured automatically. This means that, before `inflateInit_` or `deflateInit_` are called,
 the user must set the `zalloc` and `zfree` fields of the `z_stream` to valid allocation and deallocation functions,
 and the `opaque` field to either `NULL` or a pointer expected by the (de)allocation functions.
 
@@ -67,7 +67,7 @@ flag. When enabled, the value of the `LIBZ_RS_SYS_PREFIX` is used as a prefix fo
    Compiling libz-rs-sys v0.2.1 (/home/folkertdev/rust/zlib-rs/libz-rs-sys)
    Compiling libz-rs-sys-cdylib v0.2.1 (/home/folkertdev/rust/zlib-rs/libz-rs-sys-cdylib)
     Finished `release` profile [optimized + debuginfo] target(s) in 0.16s
-> objdump -tT ../target/release/libz_rs.so | grep "uncompress"
+> objdump -tT target/release/libz_rs.so | grep "uncompress"
 00000000000758e0 l     O .got	0000000000000000              _ZN7zlib_rs7inflate10uncompress17hda65e03b54919c40E$got
 0000000000025da0 l     F .text	000000000000029a              _ZN7zlib_rs7inflate10uncompress17hda65e03b54919c40E
 000000000001d700 g     F .text	0000000000000051              MY_CUSTOM_PREFIX_uncompress
@@ -79,8 +79,8 @@ flag. When enabled, the value of the `LIBZ_RS_SYS_PREFIX` is used as a prefix fo
 The dynamic library can be built without the rust `std` crate, e.g. for embedded devices that don't support it. Disabling
 the standard library has the following limitations:
 
-- CPU feature detection is currently disabled. This is true for both compile-time and run-time feature detection.
-    This means `zlib-rs` will not make use of SIMD or other custom instructions.
+- Run-time CPU feature detection is disabled. Some SIMD instructions remain in use when they are enabled
+    at compile time by the target or by compiler flags.
 - The `rust-allocator` should not be used. It internally enables the standard library, causing issues. Using `c-allocator`
     or not providing an allocator at build time is still supported. On embedded it is most common to provide a custom allocator
     that "allocates" into a custom array.

@@ -27,5 +27,5 @@ Security advisories will be published on our [github advisories page] and
 possibly through other channels.
 
 [our security page]: https://github.com/trifectatechfoundation/zlib-rs/security
-[coordinated vulnerability disclosure]: https://vuls.cert.org/confluence/display/CVD/Executive+Summary
+[coordinated vulnerability disclosure]: https://certcc.github.io/CERT-Guide-to-CVD/
 [github advisories page]: https://github.com/trifectatechfoundation/zlib-rs/security/advisories

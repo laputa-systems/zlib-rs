@@ -4,7 +4,7 @@
       make sure you pull the latest upstream commits.
 - [ ] Set the new version as an environment variable: `export VERSION=[version]`
 - [ ] In `Cargo.toml`, update the `workspace.package.version` key to the new
-      version for all the crates (all crates have the same version).
+      version for the workspace crates.
 - [ ] In `Cargo.toml` update the dependency version of `libz-rs-sys` and
       `zlib-rs` so that they have the same version (otherwise `libz-rs-sys` will
       attempt to compile with the older version).

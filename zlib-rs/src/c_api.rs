@@ -40,7 +40,7 @@ pub type voidpf = *mut c_void;
 /// - `"c-allocator"` uses an allocator based on `malloc` and `free`
 ///
 /// When both are configured, the `"rust-allocator"` is preferred. When no default allocator is configured,
-/// and custom `zalloc` and `zfree` are provided, the initialization functions will return a [`Z_STREAM_ERROR`].
+/// and no custom `zalloc` and `zfree` are provided, the initialization functions will return a [`Z_STREAM_ERROR`].
 ///
 /// When custom `zalloc` and `zfree` functions are given, they must adhere to the following contract
 /// to be safe:

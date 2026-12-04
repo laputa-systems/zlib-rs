@@ -7,12 +7,14 @@
 
 This repository contains a Rust implementation of the zlib file format that is compatible with the zlib API.
 
-This repository contains two public crates:
+This repository contains three public crates:
 
 * [zlib-rs](https://crates.io/crates/zlib-rs/), a Rust implementation based on [zlib](https://www.zlib.net/manual.html)
   with a safe rust API. This API is under development and still unstable.
 * [libz-rs-sys](https://crates.io/crates/libz-rs-sys/), a zlib-compatible C API for usage in non-Rust
   applications.
+* [libz-rs-sys-cdylib](https://crates.io/crates/libz-rs-sys-cdylib/), a dynamic and static library
+  package for C applications.
 
 ## How to use zlib-rs in your project
 

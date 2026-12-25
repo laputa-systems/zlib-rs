@@ -1469,7 +1469,7 @@ fn gzfwrite_basic() {
     );
 
     // gzfwrite with a null buffer should return 0.
-    assert_eq!(unsafe { gzfread(ptr::null_mut(), 1, 1, file) }, 0);
+    assert_eq!(unsafe { gzfwrite(ptr::null(), 2, 1, file) }, 0);
 
     // After the gzfwrite calls, the file should close cleanly.
     assert_eq!(unsafe { gzclose(file) }, Z_OK);
@@ -2006,6 +2006,277 @@ fn gzrewind_error() {
     assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
 }
 
+#[cfg(unix)]
+fn set_nonblocking(fd: c_int) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        assert!(flags >= 0);
+        assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+    }
+}
+
+#[cfg(unix)]
+fn drain_nonblocking(fd: c_int, out: &mut Vec<u8>) -> usize {
+    let mut buf = [0u8; 4096];
+    let mut total = 0;
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+        if n > 0 {
+            out.extend_from_slice(&buf[..n as usize]);
+            total += n as usize;
+        } else if n == 0 {
+            break;
+        } else {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                break;
+            }
+            panic!("unexpected read error: {err}");
+        }
+    }
+    total
+}
+
+#[cfg(unix)]
+fn inflate_gzip_bytes(compressed: &[u8], expected_len: usize) -> Vec<u8> {
+    let mut strm = libz_rs_sys::z_stream::default();
+    let ret = unsafe {
+        libz_rs_sys::inflateInit2_(
+            &mut strm,
+            31,
+            libz_rs_sys::zlibVersion(),
+            core::mem::size_of::<libz_rs_sys::z_stream>() as c_int,
+        )
+    };
+    assert_eq!(ret, Z_OK);
+
+    let mut out = vec![0u8; expected_len + 1024];
+    strm.next_in = compressed.as_ptr() as *mut u8;
+    strm.avail_in = compressed.len() as _;
+    strm.next_out = out.as_mut_ptr();
+    strm.avail_out = out.len() as _;
+
+    loop {
+        let ret = unsafe { libz_rs_sys::inflate(&mut strm, Z_NO_FLUSH) };
+        if ret == Z_STREAM_END {
+            break;
+        }
+        assert_eq!(ret, Z_OK);
+    }
+    let len = strm.total_out as usize;
+    assert_eq!(unsafe { libz_rs_sys::inflateEnd(&mut strm) }, Z_OK);
+    out.truncate(len);
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn gzwrite_nonblocking_large_buffer_recovers_after_stall() {
+    let mut fds = [0 as c_int; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    set_nonblocking(fds[0]);
+    set_nonblocking(fds[1]);
+
+    let file = unsafe { gzdopen(fds[1], CString::new("wb").unwrap().as_ptr()) };
+    assert!(!file.is_null());
+    assert_eq!(unsafe { gzbuffer(file, 8192) }, 0);
+
+    const TOTAL: usize = 400_000;
+    const CHUNK: usize = 150_000;
+    let mut data = vec![0u8; TOTAL];
+    let mut seed = 0xfeedfaceu64;
+    for b in &mut data {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        *b = seed as u8;
+    }
+
+    let mut accepted = 0usize;
+    let mut compressed = Vec::new();
+    let mut stalls = 0usize;
+    let mut idle = 0usize;
+    for _ in 0..4000 {
+        if accepted >= TOTAL || idle >= 100 {
+            break;
+        }
+        let len = Ord::min(TOTAL - accepted, CHUNK);
+        // Mimic a caller buffer that is overwritten and freed after gzwrite
+        // returns; the stream must not retain a pointer into it.
+        let mut tmp = data[accepted..][..len].to_vec();
+        let r = unsafe { gzwrite(file, tmp.as_mut_ptr().cast::<c_void>(), len as c_uint) };
+        tmp.fill(0xee);
+        drop(tmp);
+        if r > 0 {
+            accepted += r as usize;
+            idle = 0;
+        }
+        if r as usize != len {
+            stalls += 1;
+            let drained = drain_nonblocking(fds[0], &mut compressed);
+            if r <= 0 && drained == 0 {
+                idle += 1;
+            }
+        }
+    }
+
+    drain_nonblocking(fds[0], &mut compressed);
+    assert_eq!(
+        accepted, TOTAL,
+        "gzwrite stopped accepting data (stalls={stalls})"
+    );
+    assert!(stalls > 0, "test did not exercise a nonblocking stall");
+
+    assert_eq!(unsafe { gzclose_w(file) }, Z_OK);
+    drain_nonblocking(fds[0], &mut compressed);
+    assert_eq!(unsafe { libc::close(fds[0]) }, 0);
+
+    let decoded = inflate_gzip_bytes(&compressed, TOTAL);
+    assert_eq!(decoded, data);
+}
+
+#[cfg(unix)]
+#[test]
+fn gzwrite_nonblocking_retry_accounts_exactly() {
+    for &(chunk_limit, flush_mid) in &[(3000usize, false), (20000usize, true)] {
+        let mut fds = [0 as c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        set_nonblocking(fds[0]);
+        set_nonblocking(fds[1]);
+
+        let file = unsafe { gzdopen(fds[1], CString::new("wb").unwrap().as_ptr()) };
+        assert!(!file.is_null());
+        assert_eq!(unsafe { gzbuffer(file, 8192) }, 0);
+
+        const TOTAL: usize = 200_000;
+        let mut data = vec![0u8; TOTAL];
+        let mut seed = 0xfeedfaceu64;
+        for b in &mut data {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = seed as u8;
+        }
+
+        let mut accepted = 0usize;
+        let mut compressed = Vec::new();
+        let mut stalls = 0usize;
+        let mut idle = 0usize;
+        for it in 0..4000 {
+            if accepted >= TOTAL || idle >= 100 {
+                break;
+            }
+            let len = Ord::min(TOTAL - accepted, chunk_limit);
+            let mut tmp = data[accepted..][..len].to_vec();
+            let r = unsafe { gzwrite(file, tmp.as_mut_ptr().cast::<c_void>(), len as c_uint) };
+            tmp.fill(0xee);
+            drop(tmp);
+            if r > 0 {
+                accepted += r as usize;
+                idle = 0;
+            }
+            if r as usize != len {
+                stalls += 1;
+                let drained = drain_nonblocking(fds[0], &mut compressed);
+                if r <= 0 && drained == 0 {
+                    idle += 1;
+                }
+            }
+            if flush_mid && it % 3 == 2 {
+                let _ = unsafe { gzflush(file, Z_SYNC_FLUSH) };
+            }
+        }
+
+        drain_nonblocking(fds[0], &mut compressed);
+        assert_eq!(
+            accepted, TOTAL,
+            "gzwrite did not accept everything (chunk={chunk_limit} flush={flush_mid} stalls={stalls})"
+        );
+        assert!(stalls > 0, "test did not exercise a nonblocking stall");
+
+        let close = unsafe { gzclose_w(file) };
+        assert_eq!(
+            close, Z_OK,
+            "gzclose_w failed (chunk={chunk_limit} flush={flush_mid})"
+        );
+        drain_nonblocking(fds[0], &mut compressed);
+        assert_eq!(unsafe { libc::close(fds[0]) }, 0);
+
+        let decoded = inflate_gzip_bytes(&compressed, TOTAL);
+        assert_eq!(
+            decoded, data,
+            "decoded data differs from accepted bytes (chunk={chunk_limit} flush={flush_mid})"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn nonblocking_pipe() -> [c_int; 2] {
+    let mut fds = [0 as c_int; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    set_nonblocking(fds[0]);
+    set_nonblocking(fds[1]);
+    fds
+}
+
+#[cfg(unix)]
+#[test]
+fn gzseek_zeros_survive_stalled_writes() {
+    const ZEROS: usize = 1 << 20;
+
+    let fds = nonblocking_pipe();
+    let file = unsafe { gzdopen(fds[1], CString::new("wT").unwrap().as_ptr()) };
+    assert!(!file.is_null());
+    assert_eq!(unsafe { gzputc(file, b'a' as c_int) }, b'a' as c_int);
+    assert_eq!(
+        unsafe { gzseek(file, ZEROS as _, libc::SEEK_CUR) },
+        (ZEROS + 1) as _
+    );
+
+    let mut out = Vec::new();
+    let mut stalls = 0;
+    while unsafe { gzputc(file, b'z' as c_int) } == -1 {
+        stalls += 1;
+        assert!(stalls < 1000, "gzputc never completed the seek");
+        drain_nonblocking(fds[0], &mut out);
+    }
+    assert!(stalls > 0, "test did not exercise a nonblocking stall");
+    assert_eq!(unsafe { gztell(file) } as usize, ZEROS + 2);
+
+    drain_nonblocking(fds[0], &mut out);
+    assert_eq!(unsafe { gzclose_w(file) }, Z_OK);
+    drain_nonblocking(fds[0], &mut out);
+    assert_eq!(unsafe { libc::close(fds[0]) }, 0);
+
+    assert_eq!(out.len(), ZEROS + 2);
+    assert_eq!(out[0], b'a');
+    assert!(out[1..=ZEROS].iter().all(|&b| b == 0));
+    assert_eq!(out[ZEROS + 1], b'z');
+}
+
+#[cfg(unix)]
+#[test]
+fn gzseek_before_first_write() {
+    for mode in ["wT", "wb"] {
+        let fds = nonblocking_pipe();
+        let file = unsafe { gzdopen(fds[1], CString::new(mode).unwrap().as_ptr()) };
+        assert!(!file.is_null());
+        assert_eq!(unsafe { gzseek(file, 100, libc::SEEK_SET) }, 100);
+        assert_eq!(unsafe { gzputc(file, b'z' as c_int) }, b'z' as c_int);
+        assert_eq!(unsafe { gzclose_w(file) }, Z_OK);
+
+        let mut out = Vec::new();
+        drain_nonblocking(fds[0], &mut out);
+        assert_eq!(unsafe { libc::close(fds[0]) }, 0);
+        if mode == "wb" {
+            out = inflate_gzip_bytes(&out, 101);
+        }
+        let mut expected = vec![0u8; 100];
+        expected.push(b'z');
+        assert_eq!(out, expected);
+    }
+}
+
 // Get the size in bytes of a file.
 //
 // # Returns
@@ -2033,6 +2304,44 @@ mod gzprintf {
         };
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn gzprintf_retries_after_stall() {
+        const LINES: usize = 2000;
+
+        let fds = nonblocking_pipe();
+        let file = unsafe { gzdopen(fds[1], cstr!("wT").as_ptr()) };
+        assert!(!file.is_null());
+        assert_eq!(unsafe { gzbuffer(file, 1024) }, 0);
+
+        let mut out = Vec::new();
+        let mut expected = Vec::new();
+        let mut stalls = 0;
+        for i in 0..LINES {
+            let line = format!("{i:06}:{}\n", "x".repeat(i % 500));
+            let arg = CString::new(line.as_str()).unwrap();
+            loop {
+                let ret = unsafe { gzprintf(file, cstr!("%s").as_ptr(), arg.as_ptr()) };
+                if ret == line.len() as c_int {
+                    break;
+                }
+                assert_eq!(ret, Z_BUF_ERROR);
+                stalls += 1;
+                assert!(stalls < 1000, "gzprintf never recovered");
+                drain_nonblocking(fds[0], &mut out);
+            }
+            expected.extend_from_slice(line.as_bytes());
+            assert_eq!(unsafe { gztell(file) } as usize, expected.len());
+        }
+        assert!(stalls > 0, "test did not exercise a nonblocking stall");
+
+        drain_nonblocking(fds[0], &mut out);
+        assert_eq!(unsafe { gzclose_w(file) }, Z_OK);
+        drain_nonblocking(fds[0], &mut out);
+        assert_eq!(unsafe { libc::close(fds[0]) }, 0);
+        assert_eq!(out, expected);
+    }
+
     #[test]
     fn test_gzio() {
         let temp_dir_path = temp_base();
@@ -2041,12 +2350,12 @@ mod gzprintf {
 
         let path = CString::from_vec_with_nul(path(temp_path, "test_gzio.gz\0").into()).unwrap();
         let fname = &path;
-        let mut uncompr = vec![0i8; 10000 * size_of::<i32>()];
+        let mut uncompr = vec![0 as c_char; 10000 * size_of::<i32>()];
 
         test_gzio_help(fname, &mut uncompr);
     }
 
-    fn test_gzio_help(fname: &CStr, uncompr: &mut [i8]) {
+    fn test_gzio_help(fname: &CStr, uncompr: &mut [c_char]) {
         unsafe {
             let hello = cstr!("hello, hello!");
 

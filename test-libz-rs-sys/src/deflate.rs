@@ -904,6 +904,61 @@ fn test_dict_deflate() {
 }
 
 #[test]
+fn deflate_prime_repeated_mem_level_1_pending_buffer_full() {
+    let mut strm = MaybeUninit::zeroed();
+
+    unsafe {
+        let err = libz_rs_sys::deflateInit2_(
+            strm.as_mut_ptr(),
+            6,
+            Method::Deflated as i32,
+            -15,
+            1,
+            Strategy::Default as i32,
+            VERSION,
+            STREAM_SIZE,
+        );
+        assert_eq!(err, Z_OK);
+        let strm = strm.assume_init_mut();
+
+        // Each 16-bit prime adds two bytes to the 512-byte pending buffer for
+        // memLevel 1. The 256th call fills it, and the next call must report
+        // Z_BUF_ERROR instead of writing past the buffer or panicking.
+        for i in 0..256 {
+            let err = libz_rs_sys::deflatePrime(strm, 16, 0x5a5a);
+            assert_eq!(err, Z_OK, "deflatePrime call {i}");
+        }
+        assert_eq!(
+            libz_rs_sys::deflatePrime(strm, 16, 0x5a5a),
+            libz_rs_sys::Z_BUF_ERROR
+        );
+
+        let mut pending: c_uint = 0;
+        let mut bits: c_int = -1;
+        assert_eq!(
+            libz_rs_sys::deflatePending(strm, &mut pending, &mut bits),
+            Z_OK
+        );
+        assert_eq!(pending, 512);
+        assert_eq!(bits, 0);
+
+        // The stream must still be usable after the rejected call.
+        let input = b"the quick brown fox jumps over the lazy dog";
+        let mut out = [0u8; 512];
+        strm.next_in = input.as_ptr() as *mut u8;
+        strm.avail_in = input.len() as _;
+        strm.next_out = out.as_mut_ptr();
+        strm.avail_out = out.len() as _;
+        let ret = libz_rs_sys::deflate(strm, DeflateFlush::Finish as i32);
+        assert!(matches!(
+            ReturnCode::from(ret),
+            ReturnCode::Ok | ReturnCode::StreamEnd
+        ));
+        assert_eq!(libz_rs_sys::deflateEnd(strm), Z_OK);
+    }
+}
+
+#[test]
 fn test_deflate_prime() {
     unsafe fn deflate_prime_32(stream: &mut libz_rs_sys::z_stream, value: i32) -> i32 {
         // zlib's deflatePrime() takes at most 16 bits

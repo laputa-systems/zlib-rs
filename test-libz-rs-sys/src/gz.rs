@@ -2350,12 +2350,12 @@ mod gzprintf {
 
         let path = CString::from_vec_with_nul(path(temp_path, "test_gzio.gz\0").into()).unwrap();
         let fname = &path;
-        let mut uncompr = vec![0i8; 10000 * size_of::<i32>()];
+        let mut uncompr = vec![0 as c_char; 10000 * size_of::<i32>()];
 
         test_gzio_help(fname, &mut uncompr);
     }
 
-    fn test_gzio_help(fname: &CStr, uncompr: &mut [i8]) {
+    fn test_gzio_help(fname: &CStr, uncompr: &mut [c_char]) {
         unsafe {
             let hello = cstr!("hello, hello!");
 

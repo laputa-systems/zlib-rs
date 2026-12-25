@@ -2135,6 +2135,81 @@ fn gzwrite_nonblocking_large_buffer_recovers_after_stall() {
     assert_eq!(decoded, data);
 }
 
+#[cfg(unix)]
+#[test]
+fn gzwrite_nonblocking_retry_accounts_exactly() {
+    for &(chunk_limit, flush_mid) in &[(3000usize, false), (20000usize, true)] {
+        let mut fds = [0 as c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        set_nonblocking(fds[0]);
+        set_nonblocking(fds[1]);
+
+        let file = unsafe { gzdopen(fds[1], CString::new("wb").unwrap().as_ptr()) };
+        assert!(!file.is_null());
+        assert_eq!(unsafe { gzbuffer(file, 8192) }, 0);
+
+        const TOTAL: usize = 200_000;
+        let mut data = vec![0u8; TOTAL];
+        let mut seed = 0xfeedfaceu64;
+        for b in &mut data {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = seed as u8;
+        }
+
+        let mut accepted = 0usize;
+        let mut compressed = Vec::new();
+        let mut stalls = 0usize;
+        let mut idle = 0usize;
+        for it in 0..4000 {
+            if accepted >= TOTAL || idle >= 100 {
+                break;
+            }
+            let len = Ord::min(TOTAL - accepted, chunk_limit);
+            let mut tmp = data[accepted..][..len].to_vec();
+            let r = unsafe { gzwrite(file, tmp.as_mut_ptr().cast::<c_void>(), len as c_uint) };
+            tmp.fill(0xee);
+            drop(tmp);
+            if r > 0 {
+                accepted += r as usize;
+                idle = 0;
+            }
+            if r as usize != len {
+                stalls += 1;
+                let drained = drain_nonblocking(fds[0], &mut compressed);
+                if r <= 0 && drained == 0 {
+                    idle += 1;
+                }
+            }
+            if flush_mid && it % 3 == 2 {
+                let _ = unsafe { gzflush(file, Z_SYNC_FLUSH) };
+            }
+        }
+
+        drain_nonblocking(fds[0], &mut compressed);
+        assert_eq!(
+            accepted, TOTAL,
+            "gzwrite did not accept everything (chunk={chunk_limit} flush={flush_mid} stalls={stalls})"
+        );
+        assert!(stalls > 0, "test did not exercise a nonblocking stall");
+
+        let close = unsafe { gzclose_w(file) };
+        assert_eq!(
+            close, Z_OK,
+            "gzclose_w failed (chunk={chunk_limit} flush={flush_mid})"
+        );
+        drain_nonblocking(fds[0], &mut compressed);
+        assert_eq!(unsafe { libc::close(fds[0]) }, 0);
+
+        let decoded = inflate_gzip_bytes(&compressed, TOTAL);
+        assert_eq!(
+            decoded, data,
+            "decoded data differs from accepted bytes (chunk={chunk_limit} flush={flush_mid})"
+        );
+    }
+}
+
 // Get the size in bytes of a file.
 //
 // # Returns

@@ -5,7 +5,6 @@ use crate::{
     deflate, deflateEnd, deflateInit2_, deflateReset, inflate, inflateEnd, inflateInit2_,
     inflateReset, prefix, z_off64_t, z_off_t, zlibVersion,
 };
-use core::cmp::Ordering;
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use core::ptr;
 use libc::size_t; // FIXME: Switch to core::ffi::c_size_t when it's stable.
@@ -1593,18 +1592,16 @@ pub unsafe extern "C" fn gzfwrite(
     nitems: size_t,
     file: gzFile,
 ) -> size_t {
-    if size == 0 || buf.is_null() {
-        return 0;
-    }
-
     let Some(state) = (unsafe { file.cast::<GzState>().as_mut() }) else {
         return 0;
     };
 
-    // Check that we're writing and that there's no error.
-    if state.mode != GzMode::GZ_WRITE || state.err != Z_OK {
+    // Check that we're writing and that there's no serious error.
+    if state.mode != GzMode::GZ_WRITE || (state.err != Z_OK && !state.again) {
         return 0;
     }
+    // Safety: state was validated above.
+    unsafe { gz_error(state, None) };
 
     // Compute the number of bytes to write, and make sure it fits in a size_t.
     let Some(len) = size.checked_mul(nitems) else {
@@ -1613,7 +1610,7 @@ pub unsafe extern "C" fn gzfwrite(
         return 0;
     };
 
-    if len == 0 {
+    if len == 0 || buf.is_null() {
         len
     } else {
         // Safety: The caller is responsible for ensuring that `buf` points to at least
@@ -1670,7 +1667,7 @@ unsafe fn gz_write(state: &mut GzState, mut buf: *const c_void, mut len: usize) 
             buf = unsafe { buf.add(copy) };
             len -= copy;
             if len != 0 && gz_comp(state, Z_NO_FLUSH).is_err() {
-                return 0;
+                return if state.again { put - len as c_int } else { 0 };
             }
             if len == 0 {
                 break;
@@ -2017,10 +2014,12 @@ pub unsafe extern "C" fn gzflush(file: gzFile, flush: c_int) -> c_int {
         return Z_STREAM_ERROR;
     };
 
-    // Check that we're writing and that there's no error.
-    if state.mode != GzMode::GZ_WRITE || state.err != Z_OK {
+    // Check that we're writing and that there's no serious error.
+    if state.mode != GzMode::GZ_WRITE || (state.err != Z_OK && !state.again) {
         return Z_STREAM_ERROR;
     }
+    // Safety: state was validated above.
+    unsafe { gz_error(state, None) };
 
     // Check flush parameter.
     if !(0..=Z_FINISH).contains(&flush) {
@@ -2168,10 +2167,12 @@ pub unsafe extern "C" fn gzputc(file: gzFile, c: c_int) -> c_int {
         return -1;
     };
 
-    // Check that we're writing and that there's no error.
-    if state.mode != GzMode::GZ_WRITE || state.err != Z_OK {
+    // Check that we're writing and that there's no serious error.
+    if state.mode != GzMode::GZ_WRITE || (state.err != Z_OK && !state.again) {
         return -1;
     }
+    // Safety: state was validated above.
+    unsafe { gz_error(state, None) };
 
     // Check for seek request.
     if state.seek {
@@ -2230,10 +2231,12 @@ pub unsafe extern "C" fn gzputs(file: gzFile, s: *const c_char) -> c_int {
         return -1;
     }
 
-    // Check that we're writing and that there's no error.
-    if state.mode != GzMode::GZ_WRITE || state.err != Z_OK {
+    // Check that we're writing and that there's no serious error.
+    if state.mode != GzMode::GZ_WRITE || (state.err != Z_OK && !state.again) {
         return -1;
     }
+    // Safety: state was validated above.
+    unsafe { gz_error(state, None) };
 
     // Write string.
     let len = unsafe { libc::strlen(s) };
@@ -2243,9 +2246,10 @@ pub unsafe extern "C" fn gzputs(file: gzFile, s: *const c_char) -> c_int {
         return -1;
     }
     let put = unsafe { gz_write(state, s.cast::<c_void>(), len) };
-    match put.cmp(&(len as i32)) {
-        Ordering::Less => -1,
-        Ordering::Equal | Ordering::Greater => len as _,
+    if len != 0 && put == 0 {
+        -1
+    } else {
+        put
     }
 }
 
@@ -2559,10 +2563,15 @@ pub unsafe extern "C" fn gzsetparams(file: gzFile, level: c_int, strategy: c_int
         return Z_STREAM_ERROR;
     };
 
-    // Check that we're writing and that there's no error.
-    if state.mode != GzMode::GZ_WRITE || state.err != Z_OK || state.direct {
+    // Check that we're writing and that there's no serious error.
+    if state.mode != GzMode::GZ_WRITE
+        || (state.err != Z_OK && !state.again)
+        || state.direct
+    {
         return Z_STREAM_ERROR;
     }
+    // Safety: state was validated above.
+    unsafe { gz_error(state, None) };
 
     // If no change is requested, then do nothing.
     if level == c_int::from(state.level) && strategy == state.strategy {

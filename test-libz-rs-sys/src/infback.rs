@@ -41,6 +41,64 @@ fn edge_cases() {
     );
 }
 
+fn run_inflate_back_with_window<const CHUNK: usize>(
+    input: &[u8],
+    poison: u8,
+) -> (c_int, Vec<u8>) {
+    let mut strm = MaybeUninit::zeroed();
+    let mut window = vec![poison; 1 << 15];
+
+    let mut in_ctx = InputCtx {
+        data: input,
+        pos: 0,
+    };
+    let mut out_ctx = OutputCtx { buf: Vec::new() };
+
+    let in_desc: *mut c_void = &mut in_ctx as *mut _ as *mut c_void;
+    let out_desc: *mut c_void = &mut out_ctx as *mut _ as *mut c_void;
+
+    unsafe {
+        let ret = libz_rs_sys::inflateBackInit_(
+            strm.as_mut_ptr(),
+            15,
+            window.as_mut_ptr(),
+            libz_rs_sys::zlibVersion(),
+            core::mem::size_of::<libz_rs_sys::z_stream>() as c_int,
+        );
+        assert_eq!(ret, libz_rs_sys::Z_OK);
+
+        let ret = libz_rs_sys::inflateBack(
+            strm.as_mut_ptr(),
+            Some(pull_cb::<CHUNK>),
+            in_desc,
+            Some(push_cb),
+            out_desc,
+        );
+
+        let _ = libz_rs_sys::inflateBackEnd(strm.as_mut_ptr());
+        (ret, out_ctx.buf)
+    }
+}
+
+#[test]
+fn invalid_distance_before_output_is_data_error() {
+    // Corrupt raw stream whose first match reaches back before any output
+    // exists. The window is caller-owned and may contain uninitialized or
+    // stale bytes, so inflateBack must reject it without reading them.
+    const INPUT: [u8; 31] = [
+        0x63, 0x79, 0x13, 0x23, 0xf1, 0x3c, 0xb2, 0xb9, 0xec, 0xed, 0x8a, 0x33, 0x81, 0x38, 0x60,
+        0x28, 0x9c, 0x15, 0xc5, 0xd4, 0xdb, 0x50, 0x9c, 0x11, 0xf9, 0xf0, 0xc7, 0x20, 0x6a, 0x94,
+        0x49,
+    ];
+
+    let (ret_a, out_a) = run_inflate_back_with_window::<28>(&INPUT, 0xaa);
+    let (ret_b, out_b) = run_inflate_back_with_window::<28>(&INPUT, 0x55);
+
+    assert_eq!(ret_a, libz_rs_sys::Z_DATA_ERROR);
+    assert_eq!(ret_b, libz_rs_sys::Z_DATA_ERROR);
+    assert_eq!(out_a, out_b);
+}
+
 #[test]
 fn blow_up_the_stack_1() {
     const INPUT: &[u8] = include_bytes!("test-data/blow_up_the_stack_1.gz");

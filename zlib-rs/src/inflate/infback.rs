@@ -469,10 +469,6 @@ pub unsafe fn back(
                         )
                     };
 
-                    if state.window.have() < state.window.buffer_size() {
-                        unsafe { state.window.set_have(state.window.buffer_size() - left) };
-                    }
-
                     unsafe { inflate_fast_back(state) };
 
                     hold = state.bit_reader.hold();

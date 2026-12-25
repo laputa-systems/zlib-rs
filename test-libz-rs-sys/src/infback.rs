@@ -99,6 +99,90 @@ fn invalid_distance_before_output_is_data_error() {
     assert_eq!(out_a, out_b);
 }
 
+struct ChunkedInputCtx<'a> {
+    data: &'a [u8],
+    pos: usize,
+    chunk: usize,
+}
+
+unsafe extern "C" fn pull_chunked_cb(
+    desc: *mut c_void,
+    buf: *mut *const c_uchar,
+) -> c_uint {
+    let Some(ctx) = desc.cast::<ChunkedInputCtx>().as_mut() else {
+        return 0;
+    };
+    if ctx.pos >= ctx.data.len() {
+        *buf = core::ptr::null();
+        return 0;
+    }
+    let remaining = ctx.data.len() - ctx.pos;
+    let chunk = Ord::min(ctx.chunk, remaining);
+    *buf = ctx.data[ctx.pos..].as_ptr();
+    ctx.pos += chunk;
+    chunk as c_uint
+}
+
+fn run_inflate_back_chunked(input: &[u8], chunk: usize, poison: u8) -> (c_int, Vec<u8>) {
+    let mut strm = MaybeUninit::zeroed();
+    let mut window = vec![poison; 1 << 15];
+    let mut in_ctx = ChunkedInputCtx {
+        data: input,
+        pos: 0,
+        chunk,
+    };
+    let mut out_ctx = OutputCtx { buf: Vec::new() };
+
+    let in_desc: *mut c_void = &mut in_ctx as *mut _ as *mut c_void;
+    let out_desc: *mut c_void = &mut out_ctx as *mut _ as *mut c_void;
+
+    unsafe {
+        let ret = libz_rs_sys::inflateBackInit_(
+            strm.as_mut_ptr(),
+            15,
+            window.as_mut_ptr(),
+            libz_rs_sys::zlibVersion(),
+            core::mem::size_of::<libz_rs_sys::z_stream>() as c_int,
+        );
+        assert_eq!(ret, libz_rs_sys::Z_OK);
+
+        let ret = libz_rs_sys::inflateBack(
+            strm.as_mut_ptr(),
+            Some(pull_chunked_cb),
+            in_desc,
+            Some(push_cb),
+            out_desc,
+        );
+        let _ = libz_rs_sys::inflateBackEnd(strm.as_mut_ptr());
+        (ret, out_ctx.buf)
+    }
+}
+
+#[test]
+fn fast_path_invalid_distance_does_not_read_stale_window() {
+    // Fixed-Huffman block with 20 literals followed by a length-3 match at
+    // distance 32, which reaches before the start of output. Trailing ignored
+    // bytes keep enough input available for the inflate_fast path.
+    const INPUT: [u8; 44] = [
+        0x73, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74, 0x74,
+        0x74, 0x74, 0x74, 0x74, 0x74, 0x04, 0xca, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    for chunk in 1..=INPUT.len() {
+        let (ret_a, out_a) = run_inflate_back_chunked(&INPUT, chunk, 0xaa);
+        let (ret_b, out_b) = run_inflate_back_chunked(&INPUT, chunk, 0x55);
+
+        assert_eq!(
+            ret_a,
+            libz_rs_sys::Z_DATA_ERROR,
+            "chunk size {chunk}: got {ret_a}"
+        );
+        assert_eq!(ret_b, libz_rs_sys::Z_DATA_ERROR, "chunk size {chunk}");
+        assert_eq!(out_a, out_b, "chunk size {chunk}: window-dependent output");
+    }
+}
+
 #[test]
 fn blow_up_the_stack_1() {
     const INPUT: &[u8] = include_bytes!("test-data/blow_up_the_stack_1.gz");

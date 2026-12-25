@@ -63,6 +63,7 @@ struct GzState {
     level: i8,
     strategy: Strategy,
     reset: bool, // whether a reset is pending after a Z_FINISH
+    again: bool, // true if the last write stalled with EAGAIN or EWOULDBLOCK
 
     // Fields used for seek requests
     skip: i64,  // amount to skip (already rewound if backwards)
@@ -444,6 +445,7 @@ fn gz_reset(state: &mut GzState) {
     } else {
         state.reset = false; // no deflateReset pending
     }
+    state.again = false; // no stalled i/o yet
     state.seek = false; // no seek request pending
                         // Safety: It is valid to pass a null msg pointer to `gz_error`.
     unsafe { gz_error(state, None) }; // clear error status
@@ -1539,10 +1541,12 @@ pub unsafe extern "C" fn gzwrite(file: gzFile, buf: *const c_void, len: c_uint) 
         return 0;
     };
 
-    // Check that we're writing and that there's no error.
-    if state.mode != GzMode::GZ_WRITE || state.err != Z_OK {
+    // Check that we're writing and that there's no serious error.
+    if state.mode != GzMode::GZ_WRITE || (state.err != Z_OK && !state.again) {
         return 0;
     }
+    // Safety: state was validated above.
+    unsafe { gz_error(state, None) };
 
     // Check that the requested number of bytes can be represented by the return type.
     if c_int::try_from(len).is_err() {
@@ -1681,21 +1685,26 @@ unsafe fn gz_write(state: &mut GzState, mut buf: *const c_void, mut len: usize) 
         // Directly compress user buffer to file.
         // Note: For this operation, we temporarily break the invariant that
         // `state.stream.next_in` points to somewhere in the `state.input` buffer.
-        let save_next_in = state.stream.next_in;
-        state.stream.next_in = buf.cast::<_>();
+        state.stream.next_in = buf.cast::<u8>().cast_mut();
         loop {
-            let n = Ord::min(len, c_uint::MAX as usize) as c_uint;
-            state.stream.avail_in = n;
+            let n = Ord::min(len, c_uint::MAX as usize);
+            state.stream.avail_in = n as c_uint;
+            let ret = gz_comp(state, Z_NO_FLUSH);
+            let n = n - state.stream.avail_in as usize;
             state.pos += n as i64;
-            if gz_comp(state, Z_NO_FLUSH).is_err() {
-                return 0;
+            len -= n;
+            if ret.is_err() {
+                // Never retain a pointer into the caller's buffer after a
+                // stalled or failed write; retry from the internal buffer.
+                state.stream.avail_in = 0;
+                state.stream.next_in = state.input;
+                return if state.again { put - len as c_int } else { 0 };
             }
-            len -= n as usize;
             if len == 0 {
                 break;
             }
         }
-        state.stream.next_in = save_next_in;
+        state.stream.next_in = state.input;
     }
 
     // Input was all buffered or compressed.
@@ -1823,6 +1832,65 @@ fn gz_init(state: &mut GzState) -> Result<(), ()> {
 //
 // - `Ok` on success.
 // - `Err` on error.
+fn is_blocked(errno: c_int) -> bool {
+    #[cfg(not(target_os = "windows"))]
+    {
+        errno == libc::EAGAIN || errno == libc::EWOULDBLOCK
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = errno;
+        false
+    }
+}
+
+fn last_errno() -> c_int {
+    #[cfg(feature = "std")]
+    {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "dragonfly"
+        ))]
+        unsafe {
+            *libc::__error()
+        }
+        #[cfg(target_os = "android")]
+        unsafe {
+            *libc::__errno()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            extern "C" {
+                fn _errno() -> *mut c_int;
+            }
+            unsafe { *_errno() }
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "android",
+            target_os = "windows"
+        )))]
+        unsafe {
+            *libc::__errno_location()
+        }
+    }
+}
+
 fn gz_comp(state: &mut GzState, flush: c_int) -> Result<(), ()> {
     // Allocate memory if this is the first time through
     if state.input.is_null() && gz_init(state).is_err() {
@@ -1831,19 +1899,27 @@ fn gz_comp(state: &mut GzState, flush: c_int) -> Result<(), ()> {
 
     // Write directly if requested.
     if state.direct {
-        let got = unsafe {
-            libc::write(
-                state.fd,
-                state.stream.next_in.cast::<c_void>(),
-                state.stream.avail_in as _,
-            )
-        };
-        if got < 0 || got as c_uint != state.stream.avail_in {
-            // FIXME implement zstrerror and use it instead of a hard-coded error message here.
-            unsafe { gz_error(state, Some((Z_ERRNO, "write error"))) };
-            return Err(());
+        while state.stream.avail_in != 0 {
+            state.again = false;
+            let put = Ord::min(state.stream.avail_in, (c_uint::MAX >> 2) + 1);
+            let got = unsafe {
+                libc::write(
+                    state.fd,
+                    state.stream.next_in.cast::<c_void>(),
+                    put as _,
+                )
+            };
+            if got < 0 {
+                if is_blocked(last_errno()) {
+                    state.again = true;
+                }
+                // FIXME implement zstrerror and use it instead of a hard-coded error message here.
+                unsafe { gz_error(state, Some((Z_ERRNO, "write error"))) };
+                return Err(());
+            }
+            state.stream.avail_in -= got as c_uint;
+            state.stream.next_in = unsafe { state.stream.next_in.add(got as usize) };
         }
-        state.stream.avail_in = 0;
         return Ok(());
     }
 
@@ -1867,26 +1943,37 @@ fn gz_comp(state: &mut GzState, flush: c_int) -> Result<(), ()> {
         if state.stream.avail_out == 0
             || (flush != Z_NO_FLUSH && (flush != Z_FINISH || ret == Z_STREAM_END))
         {
-            // Safety: Within this gz module, `state.stream.next` and `state.stream.next_out`
-            // always point within the same allocated object, `state.stream.output`.
-            let have = unsafe { state.stream.next_out.offset_from(state.next) };
-            if have < 0 {
-                const MSG: &str = "corrupt internal state in gz_comp";
-                unsafe { gz_error(state, Some((Z_STREAM_ERROR, MSG))) };
-                return Err(());
-            }
-            if have != 0 {
-                let ret = unsafe { libc::write(state.fd, state.next.cast::<c_void>(), have as _) };
-                if ret != have as _ {
+            loop {
+                // Safety: Within this gz module, `state.next` and `state.stream.next_out`
+                // always point within the same allocated object, `state.output`.
+                let have = unsafe { state.stream.next_out.offset_from(state.next) };
+                if have < 0 {
+                    const MSG: &str = "corrupt internal state in gz_comp";
+                    unsafe { gz_error(state, Some((Z_STREAM_ERROR, MSG))) };
+                    return Err(());
+                }
+                if have == 0 {
+                    break;
+                }
+                state.again = false;
+                let put = Ord::min(have as usize, ((c_uint::MAX >> 2) + 1) as usize);
+                let writ = unsafe {
+                    libc::write(state.fd, state.next.cast::<c_void>(), put as _)
+                };
+                if writ < 0 {
+                    if is_blocked(last_errno()) {
+                        state.again = true;
+                    }
                     unsafe { gz_error(state, Some((Z_ERRNO, "write error"))) };
                     return Err(());
                 }
+                state.next = unsafe { state.next.add(writ as usize) };
             }
             if state.stream.avail_out == 0 {
                 state.stream.avail_out = state.out_size as _;
                 state.stream.next_out = state.output;
+                state.next = state.output;
             }
-            state.next = state.stream.next_out;
         }
 
         // Compress.

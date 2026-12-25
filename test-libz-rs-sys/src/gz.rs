@@ -2006,6 +2006,135 @@ fn gzrewind_error() {
     assert_eq!(unsafe { gzclose(file) }, Z_ERRNO);
 }
 
+#[cfg(unix)]
+fn set_nonblocking(fd: c_int) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        assert!(flags >= 0);
+        assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+    }
+}
+
+#[cfg(unix)]
+fn drain_nonblocking(fd: c_int, out: &mut Vec<u8>) -> usize {
+    let mut buf = [0u8; 4096];
+    let mut total = 0;
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+        if n > 0 {
+            out.extend_from_slice(&buf[..n as usize]);
+            total += n as usize;
+        } else if n == 0 {
+            break;
+        } else {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                break;
+            }
+            panic!("unexpected read error: {err}");
+        }
+    }
+    total
+}
+
+#[cfg(unix)]
+fn inflate_gzip_bytes(compressed: &[u8], expected_len: usize) -> Vec<u8> {
+    let mut strm = libz_rs_sys::z_stream::default();
+    let ret = unsafe {
+        libz_rs_sys::inflateInit2_(
+            &mut strm,
+            31,
+            libz_rs_sys::zlibVersion(),
+            core::mem::size_of::<libz_rs_sys::z_stream>() as c_int,
+        )
+    };
+    assert_eq!(ret, Z_OK);
+
+    let mut out = vec![0u8; expected_len + 1024];
+    strm.next_in = compressed.as_ptr() as *mut u8;
+    strm.avail_in = compressed.len() as _;
+    strm.next_out = out.as_mut_ptr();
+    strm.avail_out = out.len() as _;
+
+    loop {
+        let ret = unsafe { libz_rs_sys::inflate(&mut strm, Z_NO_FLUSH) };
+        if ret == Z_STREAM_END {
+            break;
+        }
+        assert_eq!(ret, Z_OK);
+    }
+    let len = strm.total_out as usize;
+    assert_eq!(unsafe { libz_rs_sys::inflateEnd(&mut strm) }, Z_OK);
+    out.truncate(len);
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn gzwrite_nonblocking_large_buffer_recovers_after_stall() {
+    let mut fds = [0 as c_int; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    set_nonblocking(fds[0]);
+    set_nonblocking(fds[1]);
+
+    let file = unsafe { gzdopen(fds[1], CString::new("wb").unwrap().as_ptr()) };
+    assert!(!file.is_null());
+    assert_eq!(unsafe { gzbuffer(file, 8192) }, 0);
+
+    const TOTAL: usize = 400_000;
+    const CHUNK: usize = 150_000;
+    let mut data = vec![0u8; TOTAL];
+    let mut seed = 0xfeedfaceu64;
+    for b in &mut data {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        *b = seed as u8;
+    }
+
+    let mut accepted = 0usize;
+    let mut compressed = Vec::new();
+    let mut stalls = 0usize;
+    let mut idle = 0usize;
+    for _ in 0..4000 {
+        if accepted >= TOTAL || idle >= 100 {
+            break;
+        }
+        let len = Ord::min(TOTAL - accepted, CHUNK);
+        // Mimic a caller buffer that is overwritten and freed after gzwrite
+        // returns; the stream must not retain a pointer into it.
+        let mut tmp = data[accepted..][..len].to_vec();
+        let r = unsafe { gzwrite(file, tmp.as_mut_ptr().cast::<c_void>(), len as c_uint) };
+        tmp.fill(0xee);
+        drop(tmp);
+        if r > 0 {
+            accepted += r as usize;
+            idle = 0;
+        }
+        if r as usize != len {
+            stalls += 1;
+            let drained = drain_nonblocking(fds[0], &mut compressed);
+            if r <= 0 && drained == 0 {
+                idle += 1;
+            }
+        }
+    }
+
+    drain_nonblocking(fds[0], &mut compressed);
+    assert_eq!(
+        accepted, TOTAL,
+        "gzwrite stopped accepting data (stalls={stalls})"
+    );
+    assert!(stalls > 0, "test did not exercise a nonblocking stall");
+
+    assert_eq!(unsafe { gzclose_w(file) }, Z_OK);
+    drain_nonblocking(fds[0], &mut compressed);
+    assert_eq!(unsafe { libc::close(fds[0]) }, 0);
+
+    let decoded = inflate_gzip_bytes(&compressed, TOTAL);
+    assert_eq!(decoded, data);
+}
+
 // Get the size in bytes of a file.
 //
 // # Returns

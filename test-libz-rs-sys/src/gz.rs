@@ -1469,7 +1469,7 @@ fn gzfwrite_basic() {
     );
 
     // gzfwrite with a null buffer should return 0.
-    assert_eq!(unsafe { gzfread(ptr::null_mut(), 1, 1, file) }, 0);
+    assert_eq!(unsafe { gzfwrite(ptr::null(), 2, 1, file) }, 0);
 
     // After the gzfwrite calls, the file should close cleanly.
     assert_eq!(unsafe { gzclose(file) }, Z_OK);

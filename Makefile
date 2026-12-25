@@ -5,6 +5,7 @@ lint:
 
 test:
 	cargo test --locked -p zlib-rs
+	cargo test --locked -p test-libz-rs-sys --features gzprintf
 
 clean:
 	@if test -L ./target || { test -e ./target && ! test -d ./target; }; then \

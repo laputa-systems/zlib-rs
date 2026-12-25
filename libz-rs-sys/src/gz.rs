@@ -132,7 +132,8 @@ impl GzState {
     /// Either
     /// - `state.input` is null.
     /// - `state.stream.next_in .. state.stream.next_in + state.stream.avail_in`
-    ///   is contained in `state.input .. state.input + state.in_size`.
+    ///   is contained in the allocation at `state.input`, which is twice
+    ///   `state.in_size` when writing.
     ///
     /// It is almost always the case that one of those two conditions is true
     /// inside this module. The notable exception is in a specific block within
@@ -1608,12 +1609,12 @@ pub unsafe extern "C" fn gzfwrite(
     };
 
     if len == 0 || buf.is_null() {
-        len
-    } else {
-        // Safety: The caller is responsible for ensuring that `buf` points to at least
-        // `len = size * nitems` readable bytes.
-        (unsafe { gz_write(state, buf, len) }) as size_t / size
+        return 0;
     }
+
+    // Safety: The caller is responsible for ensuring that `buf` points to at least
+    // `len = size * nitems` readable bytes.
+    (unsafe { gz_write(state, buf, len) }) as size_t / size
 }
 
 // Internal implementation of `gzwrite`.
@@ -1854,18 +1855,26 @@ fn last_errno() -> c_int {
             target_os = "freebsd",
             target_os = "dragonfly"
         ))]
+        // Safety: the pointer to the thread's errno is always valid.
         unsafe {
             *libc::__error()
         }
         #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+        // Safety: the pointer to the thread's errno is always valid.
         unsafe {
             *libc::__errno()
+        }
+        #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+        // Safety: the pointer to the thread's errno is always valid.
+        unsafe {
+            *libc::___errno()
         }
         #[cfg(target_os = "windows")]
         {
             extern "C" {
                 fn _errno() -> *mut c_int;
             }
+            // Safety: the pointer to the thread's errno is always valid.
             unsafe { *_errno() }
         }
         #[cfg(not(any(
@@ -1879,8 +1888,11 @@ fn last_errno() -> c_int {
             target_os = "android",
             target_os = "netbsd",
             target_os = "openbsd",
+            target_os = "illumos",
+            target_os = "solaris",
             target_os = "windows"
         )))]
+        // Safety: the pointer to the thread's errno is always valid.
         unsafe {
             *libc::__errno_location()
         }
@@ -2214,7 +2226,8 @@ pub unsafe extern "C" fn gzputc(file: gzFile, c: c_int) -> c_int {
 ///
 /// # Returns
 ///
-/// - the number of characters written, on success.
+/// - the number of characters written, on success. This is less than the length of `s`
+///   if a write to a non-blocking descriptor stalled.
 /// - `-1` in case of error.
 ///
 /// # Safety
@@ -2810,7 +2823,8 @@ pub unsafe extern "C" fn gzprintf(file: gzFile, format: *const c_char, va: ...) 
 // `state.err` afterwards to handle a `gz_comp` error.
 #[cfg(feature = "gzprintf")]
 fn gz_vacate(state: &mut GzState) -> bool {
-    // Safety: `next_in` is null or points into `state.input` between calls into this module.
+    // Safety: when `next_in` is not null, the pending input lies in the allocation at
+    // `state.input`, which has room for `2 * state.in_size` bytes.
     if state.stream.next_in.is_null() || unsafe { state.input_len() } <= state.in_size {
         return false;
     }
@@ -2886,6 +2900,10 @@ pub unsafe extern "C" fn gzvprintf(
         if !state.again {
             return state.err;
         }
+        // The stall left enough room. Clear its error, because the second `gz_vacate`
+        // may complete the write, and the error would then ask the caller to repeat
+        // output that was accepted.
+        unsafe { gz_error(state, None) };
     }
     if state.stream.avail_in == 0 {
         state.stream.next_in = state.input;

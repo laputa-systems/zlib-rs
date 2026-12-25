@@ -564,17 +564,17 @@ pub fn set_dictionary(stream: &mut DeflateStream, mut dictionary: &[u8]) -> Retu
 }
 
 pub fn prime(stream: &mut DeflateStream, mut bits: i32, value: i32) -> ReturnCode {
-    // our logic actually supports up to 32 bits.
-    debug_assert!(bits <= 16, "zlib only supports up to 16 bits here");
-
     let mut value64 = value as u64;
 
     let state = &mut stream.state;
 
-    if bits < 0
-        || bits > BitWriter::BIT_BUF_SIZE as i32
-        || bits > (core::mem::size_of_val(&value) << 3) as i32
-    {
+    if bits < 0 || bits > 16 {
+        return ReturnCode::BufError;
+    }
+
+    state.bit_writer.pending.compact();
+    let need = (usize::from(state.bit_writer.bits_valid) + bits as usize) >> 3;
+    if state.pending_buf_size() - state.bit_writer.pending.pending < need {
         return ReturnCode::BufError;
     }
 
@@ -584,14 +584,17 @@ pub fn prime(stream: &mut DeflateStream, mut bits: i32, value: i32) -> ReturnCod
         put = BitWriter::BIT_BUF_SIZE - state.bit_writer.bits_valid;
         let put = Ord::min(put as i32, bits);
 
-        if state.bit_writer.bits_valid == 0 {
-            state.bit_writer.bit_buffer = value64;
-        } else {
-            state.bit_writer.bit_buffer |=
-                (value64 & ((1 << put) - 1)) << state.bit_writer.bits_valid;
-        }
+        if put != 0 {
+            let mask = (1u64 << put) - 1;
+            if state.bit_writer.bits_valid == 0 {
+                state.bit_writer.bit_buffer = value64 & mask;
+            } else {
+                state.bit_writer.bit_buffer |=
+                    (value64 & mask) << state.bit_writer.bits_valid;
+            }
 
-        state.bit_writer.bits_valid += put as u8;
+            state.bit_writer.bits_valid += put as u8;
+        }
         state.bit_writer.flush_bits();
         value64 >>= put;
         bits -= put;

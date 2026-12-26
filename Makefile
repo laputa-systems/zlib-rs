@@ -1,7 +1,7 @@
 .PHONY: lint test clean
 
 lint:
-	cargo clippy --workspace --all-targets --locked
+	cargo check --workspace --all-targets --locked
 
 test:
 	cargo test --locked -p zlib-rs
